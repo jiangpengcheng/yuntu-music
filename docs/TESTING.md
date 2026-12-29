@@ -23,9 +23,10 @@ python3 scripts/run_android_tests.py --suite FloatingLyricsTest
 
 | 测试 | 内容 |
 | --- | --- |
-| NativeTest | 直连接口契约、扫码登录/session、345 首分页、FM、收藏/喜欢边界、歌词解析、协议测试向量 |
+| NativeTest | 直连接口契约、扫码登录/session、345 首分页、FM、红心歌单识别、心动推荐原始顺序与重复项、收藏/喜欢边界、歌词解析、协议测试向量 |
 | NativeNetworkTest | 只读瞬态 TLS 重试、写请求不重放、证书失败不重试、响应大小上限 |
 | MediaOutputTest | 播放/暂停/切歌/seek、媒体信息、悬浮卡片 |
+| HeartPlaybackTest | 独立导航和登录提示、换一批、重复歌曲的红心标记与队列高亮、FM 切换、跨批重复续播、暂停、队列恢复、无音源跳过 |
 | LargeCardTest | 等宽三行、当前句位置、歌词失败与重试、切换样式、独立位置 |
 | FloatingLyricsTest | 两行交替、颜色、宽度自适应、空歌词不拦截、窗口外点击、拖动与返回应用 |
 | OverlayTextTest | 字号颜色独立保存、下一句颜色、草稿取消/应用、恢复默认、大字号/低高度布局 |
@@ -48,3 +49,5 @@ python3 scripts/run_android_tests.py --include-live
 ## 实车测试
 
 Android API 19 编译证明代码未直接引用更新平台 API，不代表所有厂商固件都兼容。CS11 仍需人工检查扫码、长时间播放、导航共存、方控、仪表盘进度、悬浮窗与开机自启。模拟的锁屏条件和媒体广播不能替代真实硬件结果。
+
+心动播放的离线测试使用模拟账号。实测时请使用有红心歌曲的账号，在「心动播放」确认能收到推荐，播放至队尾并用方控切到下一批。切换到私人 FM 后，确认可以独立换歌并恢复先前选择的播放模式。

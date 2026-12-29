@@ -59,7 +59,7 @@ final class ConnectionFailure {
 
   static String route(String path) {
     String route = path.split("\\?", 2)[0].replaceAll("/\\d+(?=/|$)", "/:id");
-    if (route.matches("/v1/(session|logout|login/qr|login/qr/check|playlists|search|fm)"))
+    if (route.matches("/v1/(session|logout|login/qr|login/qr/check|playlists|search|fm|heart)"))
       return route;
     if (route.matches("/v1/(songs|playlists|artists|albums)/:id/(url|presentation|like|tracks)"))
       return route;

@@ -41,13 +41,21 @@ public final class PlaybackService extends Service
           handler.postDelayed(this, 1000);
         }
       };
+
+  private enum QueueKind {
+    TRACKS,
+    FM,
+    HEART
+  }
+
   private final ArrayList<Track> queue = new ArrayList<Track>();
+  private QueueKind queueKind = QueueKind.TRACKS;
   private int index = -1, generation = 0;
+  private int radioGeneration = -1;
   private boolean ready = false,
       wantsPlay = false,
       playing = false,
       resumeOnFocus = false,
-      fm = false,
       hasFocus = false;
   private String pagePath = "";
   private int pageOffset = 0;
@@ -56,7 +64,7 @@ public final class PlaybackService extends Service
   private String pageError = "";
   private final HashSet<String> unavailableTracks = new HashSet<String>();
   private boolean pendingUnavailable = false;
-  private int skippedFmBatches = 0;
+  private boolean skippedRadioBatch = false;
   private String state = "尚未播放", actualQuality = "";
   private String mode = "order";
   private final Random random = new Random();
@@ -192,11 +200,24 @@ public final class PlaybackService extends Service
   }
 
   public String mode() {
-    return mode;
+    // Follow the recommended order without overwriting the user's normal queue preference.
+    return isHeart() ? "order" : mode;
+  }
+
+  public boolean isHeart() {
+    return !isBluetooth() && queueKind == QueueKind.HEART;
+  }
+
+  private String radioName() {
+    return isHeart() ? "心动播放" : "私人 FM";
   }
 
   public ArrayList<Track> tracks() {
     return bluetooth != null ? new ArrayList<Track>() : new ArrayList<Track>(queue);
+  }
+
+  public int currentIndex() {
+    return isBluetooth() || index < 0 || index >= queue.size() ? -1 : index;
   }
 
   public int queueRevision() {
@@ -204,11 +225,11 @@ public final class PlaybackService extends Service
   }
 
   public boolean queueLoading() {
-    return pageLoading;
+    return pageLoading || radioGeneration == generation;
   }
 
   public boolean queueHasMore() {
-    return !fm && pageMore;
+    return queueKind == QueueKind.TRACKS && pageMore;
   }
 
   public String queueError() {
@@ -216,13 +237,14 @@ public final class PlaybackService extends Service
   }
 
   public String queueStatus() {
+    if (queueKind != QueueKind.TRACKS) return radioName() + (queueLoading() ? " · 正在续载…" : "");
     if (pageLoading) return "正在加载其余歌曲…";
     if (pageError.length() > 0) return "加载未完成：" + pageError;
-    return pageMore ? "还有歌曲待加载" : fm ? "私人 FM" : "已全部加载";
+    return pageMore ? "还有歌曲待加载" : "已全部加载";
   }
 
   public void loadRemainingQueue() {
-    if (isBluetooth() || fm || queue.isEmpty() || !pageMore || pagePath.length() == 0) return;
+    if (isBluetooth() || queue.isEmpty() || !queueHasMore() || pagePath.length() == 0) return;
     fillQueue = true;
     requestPage(false);
   }
@@ -259,7 +281,7 @@ public final class PlaybackService extends Service
   }
 
   public void cycleMode() {
-    if (isBluetooth()) return;
+    if (isBluetooth() || isHeart()) return;
     mode = mode.equals("order") ? "shuffle" : mode.equals("shuffle") ? "repeat" : "order";
     Api.prefs(this).edit().putString("mode", mode).apply();
     changed();
@@ -342,7 +364,7 @@ public final class PlaybackService extends Service
     queue.clear();
     queueRevision++;
     index = -1;
-    fm = false;
+    queueKind = QueueKind.TRACKS;
     pagePath = "";
     pageMore = false;
     deleteFile("queue.json");
@@ -351,6 +373,15 @@ public final class PlaybackService extends Service
 
   public void playQueue(
       ArrayList<Track> items, int selected, boolean radio, String path, int offset, boolean more) {
+    playQueue(items, selected, radio ? QueueKind.FM : QueueKind.TRACKS, path, offset, more);
+  }
+
+  public void playHeart(ArrayList<Track> items, int selected) {
+    playQueue(items, selected, QueueKind.HEART, "", 0, false);
+  }
+
+  private void playQueue(
+      ArrayList<Track> items, int selected, QueueKind kind, String path, int offset, boolean more) {
     startup.cancel();
     if (items.isEmpty()) return;
     selectSource(false);
@@ -359,12 +390,12 @@ public final class PlaybackService extends Service
     pagePath = path;
     pageOffset = offset;
     pageMore = more;
-    fillQueue = !radio && playlistQueue();
+    queueKind = kind;
+    fillQueue = queueKind == QueueKind.TRACKS && playlistQueue();
     queue.clear();
     queue.addAll(items);
     queueRevision++;
     index = Math.max(0, Math.min(selected, queue.size() - 1));
-    fm = radio;
     load();
     if (fillQueue) loadRemainingQueue();
   }
@@ -393,6 +424,11 @@ public final class PlaybackService extends Service
     }
     resumeOnFocus = false;
     wantsPlay = true;
+    if (radioGeneration == generation) {
+      state = "正在获取下一组" + radioName();
+      changed();
+      return;
+    }
     if (pendingUnavailable) {
       advanceUnavailable();
       return;
@@ -459,21 +495,25 @@ public final class PlaybackService extends Service
     }
     if (user) startup.cancel();
     if (queue.isEmpty()) return;
+    if (radioGeneration == generation) {
+      if (user && !wantsPlay) play();
+      return;
+    }
     if (user) resetUnavailable();
-    if (!user && mode.equals("repeat")) {
+    if (!user && mode().equals("repeat")) {
       load();
       return;
     }
-    if (mode.equals("shuffle") && queue.size() > 1) {
+    if (mode().equals("shuffle") && queue.size() > 1) {
       int old = index;
       while (index == old) index = random.nextInt(queue.size());
     } else {
-      if (!fm && pageMore && index >= queue.size() - 1) {
+      if (queueHasMore() && index >= queue.size() - 1) {
         requestPage(true);
         return;
       }
-      if (fm && index >= queue.size() - 1) {
-        loadFm();
+      if (queueKind != QueueKind.TRACKS && index >= queue.size() - 1) {
+        loadRadio();
         return;
       }
       index = (index + 1) % queue.size();
@@ -499,7 +539,7 @@ public final class PlaybackService extends Service
   }
 
   private void requestPage(boolean advance) {
-    if (fm || !pageMore || pagePath.length() == 0) return;
+    if (!queueHasMore() || pagePath.length() == 0) return;
     if (advance) {
       advanceGeneration = ++generation;
       pageAdvance = true;
@@ -581,20 +621,23 @@ public final class PlaybackService extends Service
     else changed(); // A background metadata failure must not interrupt current audio.
   }
 
-  private void loadFm() {
+  private void loadRadio() {
     final int ticket = ++generation;
+    radioGeneration = ticket;
+    pendingUnavailable = false;
     releasePlayer();
     playing = false;
     wantsPlay = true;
-    state = "正在获取下一组私人 FM";
+    state = "正在获取下一组" + radioName();
     changed();
     Api.request(
         this,
         "GET",
-        "/v1/fm?limit=" + Api.fmCount(this),
+        Api.radioPath(this, isHeart()),
         new Api.Callback() {
           public void done(JSONObject o, String error) {
             if (ticket != generation) return;
+            radioGeneration = -1;
             if (error != null) {
               failed(error);
               return;
@@ -602,20 +645,21 @@ public final class PlaybackService extends Service
             try {
               ArrayList<Track> more = Track.parse(o.optJSONArray("items"));
               if (more.isEmpty()) {
-                failed("私人 FM 暂无歌曲");
+                failed(radioName() + "暂无歌曲");
                 return;
               }
+              index = queue.size();
               queue.addAll(more);
               queueRevision++;
-              index++;
-              if (queue.size() > 100) {
-                int trim = queue.size() - 100;
+              // Bound playback history without trimming incoming recommendations.
+              int trim = Math.min(index, queue.size() - 100);
+              if (trim > 0) {
                 queue.subList(0, trim).clear();
                 index -= trim;
               }
               loadContinuation();
             } catch (Exception e) {
-              failed("私人 FM 响应异常");
+              failed(radioName() + "响应异常");
             }
           }
         });
@@ -733,7 +777,7 @@ public final class PlaybackService extends Service
   private void resetUnavailable() {
     unavailableTracks.clear();
     pendingUnavailable = false;
-    skippedFmBatches = 0;
+    skippedRadioBatch = false;
   }
 
   private void sourceUnavailable() {
@@ -758,7 +802,7 @@ public final class PlaybackService extends Service
 
   private void advanceUnavailable() {
     if (!wantsPlay || queue.isEmpty()) return;
-    if (mode.equals("shuffle")) {
+    if (mode().equals("shuffle")) {
       ArrayList<Integer> candidates = new ArrayList<Integer>();
       for (int i = 0; i < queue.size(); i++)
         if (!unavailableTracks.contains(queue.get(i).id)) candidates.add(i);
@@ -767,7 +811,7 @@ public final class PlaybackService extends Service
         load();
         return;
       }
-      if (!fm && pageMore) {
+      if (queueHasMore()) {
         requestPage(true);
         return;
       }
@@ -775,15 +819,18 @@ public final class PlaybackService extends Service
       for (int step = 1; step <= queue.size(); step++) {
         int at = index + step;
         if (at >= queue.size()) {
-          if (!fm && pageMore) {
+          if (queueHasMore()) {
             requestPage(true);
             return;
           }
-          if (fm && skippedFmBatches == 0 && unavailableTracks.size() < queue.size()) {
-            skippedFmBatches++;
-            loadFm();
+          if (!skippedRadioBatch
+              && (isHeart()
+                  || (queueKind == QueueKind.FM && unavailableTracks.size() < queue.size()))) {
+            skippedRadioBatch = true;
+            loadRadio();
             return;
           }
+          if (isHeart()) break; // Do not loop back through previously played recommendations.
           at %= queue.size();
         }
         if (!unavailableTracks.contains(queue.get(at).id)) {
@@ -1049,7 +1096,8 @@ public final class PlaybackService extends Service
       JSONObject o = new JSONObject();
       o.put("items", a);
       o.put("index", index);
-      o.put("fm", fm);
+      o.put("fm", queueKind == QueueKind.FM);
+      o.put("heart", queueKind == QueueKind.HEART);
       o.put("pagePath", pagePath);
       o.put("pageOffset", pageOffset);
       o.put("pageMore", pageMore);
@@ -1081,7 +1129,10 @@ public final class PlaybackService extends Service
       queue.addAll(Track.parse(o.optJSONArray("items")));
       queueRevision++;
       index = o.optInt("index", 0);
-      fm = o.optBoolean("fm");
+      queueKind =
+          o.optBoolean("heart")
+              ? QueueKind.HEART
+              : o.optBoolean("fm") ? QueueKind.FM : QueueKind.TRACKS;
       pagePath = o.optString("pagePath");
       pageOffset = o.optInt("pageOffset");
       pageMore = o.optBoolean("pageMore");

@@ -27,7 +27,12 @@ public final class MainActivity extends Activity implements PlaybackService.List
   private TextView nowTitle, nowState, time;
   private PlayerViews.Icon play, largePlay;
   private PlayerViews.Icon mode, likeButton, saveButton;
-  private ArrayList<Track> fmItems = new ArrayList<Track>();
+  private static final String FM = "私人 FM", HEART = "心动播放";
+  private static final String[] NAV = {"当前播放", "歌单", FM, HEART, "搜索", "设置"};
+  private static final String EMPTY_HINT = "从歌单、FM、心动播放或搜索中\n选一首喜欢的歌";
+  private static final String SOURCES = "歌单 / FM / 心动播放 / 搜索";
+  private ArrayList<Track> radioItems = new ArrayList<Track>();
+  private final ArrayList<TextView> heartLabels = new ArrayList<TextView>();
   private boolean liked = false, likeBusy = false;
   private int likeVersion = 0, pickerVersion = 0;
   private Dialog saveDialog;
@@ -39,11 +44,7 @@ public final class MainActivity extends Activity implements PlaybackService.List
   private PlayerViews.Icon queueButton;
   private TextView songTitle, songArtist, elapsed, total, accountLabel, playerStatus;
   private final ArrayList<TextView> navLabels = new ArrayList<TextView>();
-  private String navSection = "当前播放",
-      displayedId = "",
-      coverUrl = "",
-      lyricPlain = "",
-      lyricEmpty = "暂无歌词";
+  private String displayedId = "", coverUrl = "", lyricPlain = "", lyricEmpty = "暂无歌词";
   private JSONArray lyricLines = new JSONArray();
   private int presentationVersion = 0;
   private boolean compact;
@@ -57,7 +58,7 @@ public final class MainActivity extends Activity implements PlaybackService.List
   private Button queueRetry;
   private final ArrayList<Track> queueItems = new ArrayList<Track>();
   private int shownQueueRevision = -1;
-  private String shownQueueCurrent = "";
+  private int shownQueueCurrent = -1;
   private boolean locateQueueCurrent;
   private ArrayList<Track> shownTracks = new ArrayList<Track>();
   private String pagePath = "";
@@ -255,35 +256,35 @@ public final class MainActivity extends Activity implements PlaybackService.List
     LinearLayout.LayoutParams logoParams =
         new LinearLayout.LayoutParams(dp(compact ? 42 : 48), dp(compact ? 42 : 48));
     logoParams.bottomMargin = dp(compact ? 14 : 20);
-    nav.addView(logo, logoParams);
-    String[] labels = {"当前播放", "歌单", "FM", "搜索", "设置"};
-    for (int i = 0; i < labels.length; i++) {
-      final int which = i;
-      TextView item = text(labels[i], compact ? 14 : 15, MUTED);
+    if (height >= 380) nav.addView(logo, logoParams);
+    LinearLayout links = vertical();
+    nav.addView(links, new LinearLayout.LayoutParams(-1, 0, 1));
+    for (final String label : NAV) {
+      TextView item = text(label, compact ? 14 : 15, MUTED);
       item.setGravity(Gravity.CENTER);
+      item.setSingleLine(true);
       item.setFocusable(true);
-      item.setContentDescription(labels[i]);
+      item.setContentDescription(label);
       item.setOnClickListener(
           new View.OnClickListener() {
             public void onClick(View v) {
-              if (which == 0) nowPlaying();
-              else if (which == 1) playlists();
-              else if (which == 2) fm();
-              else if (which == 3) search();
+              if (label.equals("当前播放")) nowPlaying();
+              else if (label.equals("歌单")) playlists();
+              else if (label.equals(FM) || label.equals(HEART)) radio(label);
+              else if (label.equals("搜索")) search();
               else account();
             }
           });
       navLabels.add(item);
-      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(compact ? 44 : 55));
+      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, 0, 1);
       lp.bottomMargin = dp(compact ? 4 : 10);
-      nav.addView(item, lp);
+      links.addView(item, lp);
     }
-    nav.addView(new View(this), new LinearLayout.LayoutParams(1, 0, 1));
     accountLabel = text("云途 · 随心听", 11, 0xff61616e);
     accountLabel.setGravity(Gravity.CENTER);
     accountLabel.setSingleLine(true);
     accountLabel.setEllipsize(android.text.TextUtils.TruncateAt.END);
-    nav.addView(accountLabel, new LinearLayout.LayoutParams(-1, dp(24)));
+    if (height >= 340) nav.addView(accountLabel, new LinearLayout.LayoutParams(-1, dp(24)));
     View divider = new View(this);
     divider.setBackgroundColor(LINE_COLOR());
     root.addView(divider, new LinearLayout.LayoutParams(dp(1), -1));
@@ -389,7 +390,9 @@ public final class MainActivity extends Activity implements PlaybackService.List
             "顺序播放",
             new Runnable() {
               public void run() {
-                if (service != null) service.cycleMode();
+                if (service == null) return;
+                if (service.isHeart()) toast("心动播放按推荐顺序续播，播放其他列表即可退出");
+                else service.cycleMode();
               }
             });
     queueButton =
@@ -411,7 +414,7 @@ public final class MainActivity extends Activity implements PlaybackService.List
 
   private void togglePlayback() {
     if (service != null && service.current() != null) service.toggle();
-    else if (section.equals("私人 FM") && !fmItems.isEmpty()) playFm(0);
+    else if (section.equals(FM) || section.equals(HEART)) playRadio(0);
     else playlists();
   }
 
@@ -440,11 +443,9 @@ public final class MainActivity extends Activity implements PlaybackService.List
   }
 
   private void selectNav(String selected) {
-    navSection = selected;
-    String[] keys = {"当前播放", "歌单", "FM", "搜索", "设置"};
     for (int i = 0; i < navLabels.size(); i++) {
       TextView item = navLabels.get(i);
-      boolean active = keys[i].equals(selected);
+      boolean active = NAV[i].equals(selected);
       item.setTextColor(active ? ACCENT : MUTED);
       item.setTypeface(null, active ? Typeface.BOLD : Typeface.NORMAL);
       item.setBackground(bg(active ? 0xff331c23 : PANEL));
@@ -454,13 +455,15 @@ public final class MainActivity extends Activity implements PlaybackService.List
   private void clearPage() {
     searchDetail = false;
     pageVersion++;
+    radioItems = new ArrayList<Track>();
+    heartLabels.clear();
     content.removeAllViews();
     queueList = null;
     queueAdapter = null;
     queueRetry = null;
     queueItems.clear();
     shownQueueRevision = -1;
-    shownQueueCurrent = "";
+    shownQueueCurrent = -1;
     locateQueueCurrent = false;
     seek = null;
     largePlay = null;
@@ -606,7 +609,7 @@ public final class MainActivity extends Activity implements PlaybackService.List
     songArtist.setSingleLine(true);
     songArtist.setEllipsize(android.text.TextUtils.TruncateAt.END);
     right.addView(songArtist, new LinearLayout.LayoutParams(-1, dp(30)));
-    playerStatus = text("歌单 / FM / 搜索", 11, 0xff63636f);
+    playerStatus = text(SOURCES, 11, 0xff63636f);
     playerStatus.setSingleLine(true);
     playerStatus.setEllipsize(android.text.TextUtils.TruncateAt.END);
     right.addView(playerStatus, new LinearLayout.LayoutParams(-1, dp(24)));
@@ -747,13 +750,25 @@ public final class MainActivity extends Activity implements PlaybackService.List
   }
 
   private void row(LinearLayout parent, String title, String subtitle, final Runnable action) {
+    row(parent, title, subtitle, null, action);
+  }
+
+  private void row(
+      LinearLayout parent, String title, String subtitle, TextView note, final Runnable action) {
     LinearLayout box = vertical();
     box.setPadding(dp(16), dp(9), dp(12), dp(9));
     box.setBackground(bg(0xff19191f));
     TextView name = text(title, 18, INK);
     name.setSingleLine(true);
     name.setEllipsize(android.text.TextUtils.TruncateAt.END);
-    box.addView(name);
+    if (note == null) box.addView(name);
+    else {
+      LinearLayout heading = new LinearLayout(this);
+      heading.setGravity(Gravity.CENTER_VERTICAL);
+      heading.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
+      heading.addView(note);
+      box.addView(heading);
+    }
     TextView sub = text(subtitle, 13, MUTED);
     sub.setSingleLine(true);
     sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -1128,88 +1143,136 @@ public final class MainActivity extends Activity implements PlaybackService.List
     else super.onBackPressed();
   }
 
-  private void fm() {
-    section = "私人 FM";
-    selectNav("FM");
-    page("私人 FM");
-    fmItems = new ArrayList<Track>();
+  private void markHeartSong(String id, boolean isLiked) {
+    for (int i = 0; i < heartLabels.size(); i++)
+      if (id.equals(radioItems.get(i).id)) setHeartLabel(heartLabels.get(i), isLiked);
+  }
+
+  private void setHeartLabel(TextView note, boolean isLiked) {
+    note.setText(isLiked ? "红心歌曲" : "推荐");
+    note.setTextColor(isLiked ? ACCENT : MUTED);
+  }
+
+  private void radio(final String source) {
+    section = source;
+    selectNav(source);
     final LinearLayout actions = new LinearLayout(this);
+    actions.setGravity(Gravity.CENTER_VERTICAL);
+    if (compact) {
+      clearPage();
+      content.setPadding(dp(18), dp(8), dp(18), dp(4));
+      TextView title = text(source, 21, INK);
+      title.setTypeface(null, Typeface.BOLD);
+      actions.addView(title, new LinearLayout.LayoutParams(dp(108), dp(48)));
+    } else page(source);
+    final boolean heart = HEART.equals(source);
     final Button start =
         button(
             "播放全部",
             new Runnable() {
               public void run() {
-                playFm(0);
+                playRadio(0);
               }
             });
     start.setEnabled(false);
-    start.setTextColor(ACCENT);
-    actions.addView(start, new LinearLayout.LayoutParams(dp(140), dp(48)));
-    Button refresh =
+    start.setTextColor(MUTED);
+    actions.addView(start, new LinearLayout.LayoutParams(dp(164), dp(48)));
+    final Button refresh =
         button(
             "换一批",
             new Runnable() {
               public void run() {
-                fm();
+                radio(source);
               }
             });
+    refresh.setEnabled(false);
+    refresh.setAlpha(.5f);
     LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(dp(110), dp(48));
     rp.leftMargin = dp(12);
     actions.addView(refresh, rp);
+    if (heart && !compact) {
+      TextView hint = text("根据红心歌曲推荐，听完自动续播", 14, MUTED);
+      hint.setPadding(dp(18), 0, 0, 0);
+      actions.addView(hint, new LinearLayout.LayoutParams(0, dp(48), 1));
+    }
+    actions.setPadding(0, 0, 0, dp(10));
     content.addView(actions);
     scroller();
-    pageStatus.setText("正在加载，目标 " + Api.fmCount(this) + " 首…");
+    pageStatus.setText(heart ? "正在获取心动推荐…" : "正在加载，目标 " + Api.fmCount(this) + " 首…");
     final int version = pageVersion;
     final LinearLayout target = rows;
     final TextView status = pageStatus;
     Api.request(
         this,
         "GET",
-        "/v1/fm?limit=" + Api.fmCount(this),
+        Api.radioPath(this, heart),
         new Api.Callback() {
           public void done(JSONObject o, String error) {
             if (version != pageVersion) return;
+            refresh.setEnabled(true);
+            refresh.setAlpha(1f);
             if (error != null) {
               status.setText(error);
+              refresh.setText("重试");
+              if (o != null && "LOGIN_REQUIRED".equals(o.optString("code")))
+                row(
+                    target,
+                    "扫码登录",
+                    "使用手机网易云音乐扫码后收听" + source,
+                    new Runnable() {
+                      public void run() {
+                        login();
+                      }
+                    });
               return;
             }
             try {
-              fmItems = Track.parse(o.optJSONArray("items"));
-              for (int i = 0; i < fmItems.size(); i++) {
+              JSONArray items = o.getJSONArray("items");
+              radioItems = Track.parse(items);
+              for (int i = 0; i < radioItems.size(); i++) {
                 final int at = i;
-                Track t = fmItems.get(i);
+                Track t = radioItems.get(i);
+                TextView note = null;
+                if (heart) {
+                  note = text("", 13, MUTED);
+                  note.setPadding(dp(12), 0, dp(6), 0);
+                  heartLabels.add(note);
+                  setHeartLabel(note, items.getJSONObject(i).optBoolean("liked"));
+                }
                 row(
                     target,
                     (i + 1) + "  " + t.name,
                     t.artist + " · " + t.album,
+                    note,
                     new Runnable() {
                       public void run() {
-                        playFm(at);
+                        playRadio(at);
                       }
                     });
               }
-              start.setEnabled(!fmItems.isEmpty());
-              start.setText("播放全部 · " + fmItems.size() + " 首");
+              if (radioItems.isEmpty()) {
+                status.setText("暂时没有推荐，点换一批重试");
+                return;
+              }
+              start.setEnabled(true);
+              start.setTextColor(ACCENT);
+              start.setText("播放全部 · " + radioItems.size() + " 首");
               status.setText(
-                  fmItems.isEmpty()
-                      ? "暂时没有推荐，点换一批重试"
-                      : o.optBoolean("partial")
-                          ? "本次获得 "
-                              + fmItems.size()
-                              + " / "
-                              + o.optInt("requested")
-                              + " 首 · 点击歌曲开始播放"
-                          : "已加载 " + fmItems.size() + " 首 · 点击歌曲开始播放");
+                  "已加载 "
+                      + radioItems.size()
+                      + (o.optBoolean("partial") ? " / " + o.optInt("requested") : "")
+                      + " 首 · 点击歌曲开始播放");
             } catch (Exception e) {
-              status.setText("私人 FM 数据异常，请重试");
+              status.setText(source + "数据异常，请重试");
             }
           }
         });
   }
 
-  private void playFm(int index) {
-    if (service != null && !fmItems.isEmpty())
-      service.playQueue(new ArrayList<Track>(fmItems), index, true, "", 0, false);
+  private void playRadio(int index) {
+    if (service == null || radioItems.isEmpty()) return;
+    if (HEART.equals(section)) service.playHeart(radioItems, index);
+    else service.playQueue(radioItems, index, true, "", 0, false);
   }
 
   private void queue() {
@@ -1259,10 +1322,7 @@ public final class MainActivity extends Activity implements PlaybackService.List
               labels = (TextView[]) box.getTag();
             }
             Track item = queueItems.get(at);
-            boolean current =
-                service != null
-                    && service.current() != null
-                    && item.id.equals(service.current().id);
+            boolean current = at == shownQueueCurrent;
             labels[0].setText((current ? "正在播放  ·  " : (at + 1) + "  ") + item.name);
             labels[0].setTextColor(current ? ACCENT : INK);
             labels[1].setText(item.artist);
@@ -1298,21 +1358,18 @@ public final class MainActivity extends Activity implements PlaybackService.List
 
   private void renderQueue() {
     if (!section.equals("队列") || queueAdapter == null || service == null) return;
-    String current = service.current() == null ? "" : service.current().id;
-    if (shownQueueRevision != service.queueRevision() || !current.equals(shownQueueCurrent)) {
+    int current = service.currentIndex();
+    if (shownQueueRevision != service.queueRevision() || current != shownQueueCurrent) {
       queueItems.clear();
       queueItems.addAll(service.tracks());
       shownQueueRevision = service.queueRevision();
       shownQueueCurrent = current;
       queueAdapter.notifyDataSetChanged();
     }
-    if (locateQueueCurrent) {
-      int currentIndex = queueItems.indexOf(service.current());
-      if (currentIndex >= 0) {
-        // Only locate on entry (including a late service connection), never on refresh.
-        queueList.setSelectionFromTop(currentIndex, 0);
-        locateQueueCurrent = false;
-      }
+    if (locateQueueCurrent && current >= 0) {
+      // Only locate on entry (including a late service connection), never on refresh.
+      queueList.setSelectionFromTop(current, 0);
+      locateQueueCurrent = false;
     }
     pageStatus.setText(queueItems.size() + " 首 · " + service.queueStatus());
     queueRetry.setVisibility(
@@ -1433,7 +1490,7 @@ public final class MainActivity extends Activity implements PlaybackService.List
     for (int i = 0; i < values.length; i++)
       if (values[i].equals(prefs.getString("quality", "exhigh"))) quality.setSelection(i);
     form.addView(quality);
-    form.addView(text("私人 FM 每批目标数量", 14, MUTED));
+    form.addView(text("私人 FM 和心动播放每批目标数量", 14, MUTED));
     final int[] counts = {10, 20, 30, 50};
     final Spinner fmCount = new Spinner(this);
     fmCount.setAdapter(
@@ -1444,7 +1501,7 @@ public final class MainActivity extends Activity implements PlaybackService.List
     for (int i = 0; i < counts.length; i++)
       if (counts[i] == Api.fmCount(this)) fmCount.setSelection(i);
     form.addView(fmCount);
-    form.addView(text("下一次加载 FM 或自动续播时生效；实际数量取决于上游推荐。", 12, MUTED));
+    form.addView(text("下次加载或自动续播时生效，实际数量取决于网易云推荐。", 12, MUTED));
     final CheckBox screen = new CheckBox(this);
     screen.setText("应用在前台时保持屏幕常亮");
     screen.setChecked(prefs.getBoolean("screen", false));
@@ -1685,7 +1742,8 @@ public final class MainActivity extends Activity implements PlaybackService.List
             if (code == 803) {
               if (qrDialog != null) qrDialog.dismiss();
               toast("登录成功");
-              playlists();
+              if (HEART.equals(section) || FM.equals(section)) radio(section);
+              else playlists();
             } else if (code != 800)
               handler.postDelayed(
                   new Runnable() {
@@ -1703,6 +1761,7 @@ public final class MainActivity extends Activity implements PlaybackService.List
     renderQueue();
     Track t = service.current();
     boolean bluetooth = service.isBluetooth();
+    boolean heart = service.isHeart();
     if (sourceChoice != null) sourceChoice.setText(bluetooth ? "音源 · 蓝牙音乐  ▾" : "音源 · 网易云  ▾");
     if (seek != null) seek.setEnabled(!bluetooth);
     if (mode != null) {
@@ -1725,15 +1784,19 @@ public final class MainActivity extends Activity implements PlaybackService.List
     if (songArtist != null)
       songArtist.setText(
           t == null ? "云途音乐" : t.artist + (t.album.length() > 0 ? "  ·  " + t.album : ""));
-    if (playerStatus != null) playerStatus.setText(t == null ? "歌单 / FM / 搜索" : state);
-    if (t != null && !section.equals("当前播放")) nowState.setText(t.artist + " · " + service.status());
+    String source = heart ? HEART + " · " : "";
+    if (playerStatus != null) playerStatus.setText(t == null ? SOURCES : source + state);
+    if (t != null && !section.equals("当前播放"))
+      nowState.setText(source + t.artist + " · " + service.status());
     if (mode != null) {
-      mode.kind = service.mode();
-      mode.tinted = false;
+      mode.kind = heart ? "pulse" : service.mode();
+      mode.tinted = heart;
       mode.setContentDescription(
-          service.mode().equals("repeat")
-              ? "单曲循环"
-              : service.mode().equals("shuffle") ? "乱序播放" : "顺序播放");
+          heart
+              ? "心动播放 · 按推荐顺序续播"
+              : service.mode().equals("repeat")
+                  ? "单曲循环"
+                  : service.mode().equals("shuffle") ? "乱序播放" : "顺序播放");
       mode.invalidate();
     }
     String id = t == null ? "" : t.id;
@@ -1747,12 +1810,12 @@ public final class MainActivity extends Activity implements PlaybackService.List
         coverUrl = "";
         lyricLines = new JSONArray();
         lyricPlain = "";
-        lyricEmpty = "从歌单、FM 或搜索中\n选一首喜欢的歌";
+        lyricEmpty = EMPTY_HINT;
         ArtworkLoader.load(miniArt, "", 160);
         if (albumArt != null) ArtworkLoader.load(albumArt, "", 480);
         renderLyrics();
       }
-    } else if (t == null && lyricsView != null) lyricsView.message("从歌单、FM 或搜索中\n选一首喜欢的歌");
+    } else if (t == null && lyricsView != null) lyricsView.message(EMPTY_HINT);
     updateLikeButton();
     updateProgress();
   }
@@ -1790,7 +1853,10 @@ public final class MainActivity extends Activity implements PlaybackService.List
           public void done(JSONObject o, String error) {
             if (version != likeVersion || !isCurrent(track.id)) return;
             likeBusy = false;
-            if (error == null) liked = o.optBoolean("liked");
+            if (error == null) {
+              liked = o.optBoolean("liked");
+              markHeartSong(track.id, liked);
+            }
             updateLikeButton();
           }
         });
@@ -1814,6 +1880,7 @@ public final class MainActivity extends Activity implements PlaybackService.List
         "/v1/songs/" + track.id + "/like?value=" + desired,
         new Api.Callback() {
           public void done(JSONObject o, String error) {
+            if (error == null) markHeartSong(track.id, o.optBoolean("liked"));
             if (version == likeVersion && isCurrent(track.id)) {
               likeBusy = false;
               if (error == null) liked = o.optBoolean("liked");
