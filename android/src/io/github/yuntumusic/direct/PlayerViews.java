@@ -60,7 +60,7 @@ final class PlayerViews {
       canvas.scale(s / 100, s / 100);
       // Match the queue glyph's optical size while preserving a 44 dp touch target.
       float glyphScale =
-          kind.equals("heart") || kind.equals("save")
+          kind.equals("heart") || kind.equals("save") || kind.equals("pulse")
               ? .685f
               : kind.equals("shuffle")
                   ? .66f
@@ -90,6 +90,16 @@ final class PlayerViews {
         heart.cubicTo(78, 50, 62, 62, 50, 72);
         p.setStyle(tinted ? Paint.Style.FILL : Paint.Style.STROKE);
         canvas.drawPath(heart, p);
+      } else if (kind.equals("pulse")) {
+        p.setStyle(Paint.Style.STROKE);
+        Path pulse = new Path();
+        pulse.moveTo(18, 51);
+        pulse.lineTo(34, 51);
+        pulse.lineTo(44, 25);
+        pulse.lineTo(56, 75);
+        pulse.lineTo(66, 51);
+        pulse.lineTo(82, 51);
+        canvas.drawPath(pulse, p);
       } else if (kind.equals("save")) {
         p.setStyle(Paint.Style.STROKE);
         Path folder = new Path();

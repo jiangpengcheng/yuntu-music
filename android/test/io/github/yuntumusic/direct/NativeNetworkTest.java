@@ -56,6 +56,12 @@ public final class NativeNetworkTest extends Instrumentation {
       return new Certificate[0];
     }
 
+    // KitKat's base URLConnection need not store headers for this fake connection.
+    public void setRequestProperty(String key, String value) {
+      super.setRequestProperty(key, value);
+      if (attempt > 1 && "Connection".equalsIgnoreCase(key)) retriedClose = "close".equals(value);
+    }
+
     public OutputStream getOutputStream() {
       return new ByteArrayOutputStream() {
         public void close() {
@@ -76,7 +82,6 @@ public final class NativeNetworkTest extends Instrumentation {
     }
 
     public InputStream getInputStream() {
-      if (attempt > 1) retriedClose = "close".equals(getRequestProperty("Connection"));
       return new ByteArrayInputStream(
           NativeCrypto.bytes(mode.equals("oversize") ? "" : "{\"code\":200}")) {
         int readBytes;

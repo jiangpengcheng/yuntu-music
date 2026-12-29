@@ -12,6 +12,7 @@ import org.json.*;
 
 /** In-process replacement for the gateway's /v1 contract; no local HTTP listener. */
 final class NativeApi {
+  private static final Pattern RESOURCE_ID = Pattern.compile("[1-9][0-9]{0,14}");
   private static NativeApi instance;
 
   static synchronized NativeApi get(Context c) {
@@ -27,6 +28,8 @@ final class NativeApi {
   private long pendingExpires;
   private Set<String> liked;
   private long likedAt, likedEpoch;
+  private String heartPlaylistId;
+  private long heartAt, heartEpoch;
   private JSONArray playlistIds;
   private String playlistId = "";
   private long playlistAt, playlistEpoch;
@@ -54,13 +57,12 @@ final class NativeApi {
   }
 
   static Failure fail(int code) {
+    if (code == 301 || code == 401) return new Failure(code, "登录已失效，请重新扫码", "LOGIN_REQUIRED");
     return new Failure(
         code,
-        code == 301 || code == 401
-            ? "登录已失效，请重新扫码"
-            : code == 460
-                ? "网易云风控拒绝了请求（460），请稍后重试"
-                : code == 512 ? "未能收藏，歌曲可能已在歌单中" : "网易云接口返回异常（" + code + "），请稍后重试",
+        code == 460
+            ? "网易云风控拒绝了请求（460），请稍后重试"
+            : code == 512 ? "未能收藏，歌曲可能已在歌单中" : "网易云接口返回异常（" + code + "），请稍后重试",
         null);
   }
 
@@ -116,7 +118,7 @@ final class NativeApi {
 
   private void require(Session s) throws Failure {
     if (!NativeTransport.cookies(s.cookie).containsKey("MUSIC_U"))
-      throw new Failure(401, "请先扫码登录", null);
+      throw new Failure(401, "请先扫码登录", "LOGIN_REQUIRED");
   }
 
   private JSONObject call(
@@ -135,9 +137,26 @@ final class NativeApi {
   }
 
   private JSONObject profile(Session s) throws Exception {
-    JSONObject p = call(s, "/api/w/nuser/account/get", obj(), "weapi").optJSONObject("profile");
+    return profile(s, 0);
+  }
+
+  private JSONObject profile(Session s, long deadline) throws Exception {
+    JSONObject p =
+        call(s, "/api/w/nuser/account/get", obj(), "weapi", false, readTimeout(deadline))
+            .optJSONObject("profile");
     if (p == null) throw fail(301);
     return p;
+  }
+
+  private JSONObject userPlaylists(Session s, String uid, int offset, int timeout)
+      throws Exception {
+    return call(
+        s,
+        "/api/user/playlist",
+        obj("uid", uid, "offset", offset, "limit", 50, "includeVideo", true),
+        "weapi",
+        false,
+        timeout);
   }
 
   JSONObject request(String method, String path) throws Exception {
@@ -151,6 +170,7 @@ final class NativeApi {
         pendingId = "";
         pendingKey = "";
         liked = null;
+        heartPlaylistId = null;
         playlistIds = null;
         if (!prefs.edit().remove("cookie").commit()) throw new IOException("无法清除本地登录状态");
       }
@@ -173,12 +193,7 @@ final class NativeApi {
     if (p.equals("/v1/playlists")) {
       require(s);
       String uid = profile(s).getString("userId");
-      JSONObject r =
-          call(
-              s,
-              "/api/user/playlist",
-              obj("uid", uid, "offset", offset, "limit", 50, "includeVideo", true),
-              "weapi");
+      JSONObject r = userPlaylists(s, uid, offset, 12000);
       JSONArray raw = array(r, "playlist"), items = new JSONArray();
       for (int i = 0; i < raw.length(); i++) {
         JSONObject item = raw.getJSONObject(i);
@@ -209,8 +224,9 @@ final class NativeApi {
     }
     if (p.equals("/v1/search")) return search(s, u, offset);
     if (p.equals("/v1/fm")) return fm(s, Math.min(50, Math.max(1, number(u, "limit", 20))));
+    if (p.equals("/v1/heart") && method.equals("GET")) return heart(s, u);
     List<String> parts = u.getPathSegments();
-    if (parts.size() != 4 || !parts.get(2).matches("[1-9][0-9]{0,14}"))
+    if (parts.size() != 4 || !RESOURCE_ID.matcher(parts.get(2)).matches())
       throw new IOException("不支持的接口");
     String kind = parts.get(1), id = parts.get(2), action = parts.get(3);
     if (kind.equals("songs")) {
@@ -222,7 +238,7 @@ final class NativeApi {
       if (kind.equals("playlists") && method.equals("POST")) {
         require(s);
         String song = u.getQueryParameter("songId");
-        if (song == null || !song.matches("[1-9][0-9]{0,14}")) throw new IOException("歌曲 ID 无效");
+        if (song == null || !RESOURCE_ID.matcher(song).matches()) throw new IOException("歌曲 ID 无效");
         String uid = profile(s).getString("userId");
         JSONObject detail =
             call(s, "/api/v6/playlist/detail", obj("id", id, "n", 1, "s", 0), "eapi");
@@ -372,6 +388,7 @@ final class NativeApi {
         pendingKey = "";
         epoch++;
         liked = null;
+        heartPlaylistId = null;
         playlistIds = null;
       }
       if (status == 800) {
@@ -405,18 +422,27 @@ final class NativeApi {
       }
       return obj("liked", Boolean.parseBoolean(value));
     }
+    return obj("liked", likedSongs(s, null, 0).contains(id));
+  }
+
+  private Set<String> likedSongs(Session s, String uid, long deadline) throws Exception {
     long revision;
     synchronized (lock) {
       if (liked != null
           && likedEpoch == s.generation
-          && SystemClock.elapsedRealtime() - likedAt < 60000)
-        return obj("liked", liked.contains(id));
+          && SystemClock.elapsedRealtime() - likedAt < 60000) return liked;
       revision = likeRevision;
     }
-    String uid = profile(s).getString("userId");
-    JSONArray ids = array(call(s, "/api/song/like/get", obj("uid", uid), "eapi"), "ids");
+    if (uid == null) uid = profile(s, deadline).getString("userId");
+    JSONArray ids =
+        array(
+            call(s, "/api/song/like/get", obj("uid", uid), "eapi", false, readTimeout(deadline)),
+            "ids");
     Set<String> result = new HashSet<String>();
-    for (int i = 0; i < ids.length(); i++) result.add(ids.getString(i));
+    for (int i = 0; i < ids.length(); i++) {
+      String id = ids.optString(i);
+      if (RESOURCE_ID.matcher(id).matches()) result.add(id);
+    }
     synchronized (lock) {
       current(s);
       if (revision == likeRevision) {
@@ -425,7 +451,7 @@ final class NativeApi {
         likedAt = SystemClock.elapsedRealtime();
       }
     }
-    return obj("liked", result.contains(id));
+    return result;
   }
 
   private JSONObject playlist(Session s, String id, int offset) throws Exception {
@@ -562,6 +588,100 @@ final class NativeApi {
         r.has(countKey) ? offset + raw.length() < r.optInt(countKey) : raw.length() == 50);
   }
 
+  private static int readTimeout(long deadline) throws IOException {
+    if (deadline == 0) return 12000;
+    long remaining = deadline - SystemClock.elapsedRealtime();
+    if (remaining < 500) throw new java.net.SocketTimeoutException();
+    return (int) Math.min(6000, remaining);
+  }
+
+  private static boolean sessionFailure(Exception e) {
+    if (!(e instanceof Failure)) return false;
+    int code = ((Failure) e).code;
+    return code == 301 || code == 401 || code == 409;
+  }
+
+  private String findHeartPlaylist(Session s, String uid, long deadline) throws Exception {
+    int offset = 0;
+    Set<String> pageEnds = new HashSet<String>();
+    while (true) {
+      JSONObject page = userPlaylists(s, uid, offset, readTimeout(deadline));
+      JSONArray lists = array(page, "playlist");
+      for (int i = 0; i < lists.length(); i++) {
+        // A subscribed playlist can also have specialType 5. Only use this account's own list.
+        JSONObject list = lists.optJSONObject(i);
+        if (list == null || list.optInt("specialType") != 5) continue;
+        String owner = str(list.optJSONObject("creator"), "userId");
+        if (owner.isEmpty()) owner = str(list, "userId");
+        String id = str(list, "id");
+        if (uid.equals(owner) && RESOURCE_ID.matcher(id).matches()) return id;
+      }
+      if (!page.optBoolean("more") || lists.length() == 0) break;
+      if (!pageEnds.add(str(lists.optJSONObject(lists.length() - 1), "id"))) break;
+      offset += lists.length();
+    }
+    throw new IOException("未找到你的红心歌单，请稍后重试");
+  }
+
+  private JSONObject heart(Session s, Uri u) throws Exception {
+    require(s);
+    int limit = Math.min(50, Math.max(1, number(u, "limit", 20)));
+    long deadline = SystemClock.elapsedRealtime() + 18000;
+    String uid = null, pid;
+    synchronized (lock) {
+      pid =
+          heartEpoch == s.generation && SystemClock.elapsedRealtime() - heartAt < 300000
+              ? heartPlaylistId
+              : null;
+    }
+    if (pid == null) {
+      uid = profile(s, deadline).getString("userId");
+      pid = findHeartPlaylist(s, uid, deadline);
+      synchronized (lock) {
+        current(s);
+        heartPlaylistId = pid;
+        heartAt = SystemClock.elapsedRealtime();
+        heartEpoch = s.generation;
+      }
+    }
+    Set<String> likes = likedSongs(s, uid, deadline);
+    if (likes.isEmpty()) throw new Failure(400, "请先在网易云音乐中喜欢至少一首歌曲", "NO_LIKED_SONGS");
+    String seed = new ArrayList<String>(likes).get(new Random().nextInt(likes.size()));
+    // The requested count is a hint. Keep every valid occurrence in the server's order.
+    JSONArray raw =
+        array(
+            call(
+                s,
+                "/api/playmode/intelligence/list",
+                obj(
+                    "songId",
+                    seed,
+                    "type",
+                    "fromPlayOne",
+                    "playlistId",
+                    pid,
+                    "startMusicId",
+                    seed,
+                    "count",
+                    limit),
+                "eapi",
+                false,
+                readTimeout(deadline)),
+            "data");
+    JSONArray result = new JSONArray();
+    for (int i = 0; i < raw.length(); i++) {
+      JSONObject row = raw.optJSONObject(i);
+      if (row == null) continue;
+      JSONObject song = row.optJSONObject("songInfo");
+      if (song == null && !row.has("songInfo") && row.has("name")) song = row;
+      String id = str(song, "id");
+      if (RESOURCE_ID.matcher(id).matches())
+        result.put(track(song).put("liked", likes.contains(id)));
+    }
+    current(s);
+    return obj("items", result, "requested", limit, "partial", result.length() < limit);
+  }
+
   private JSONObject fm(Session s, int limit) throws Exception {
     require(s);
     long deadline = SystemClock.elapsedRealtime() + 16000;
@@ -582,11 +702,7 @@ final class NativeApi {
                 call(s, "/api/v1/radio/get", obj(), "weapi", false, Math.min(6000, remaining)),
                 "data");
       } catch (Exception e) {
-        if (result.length() == 0
-            || (e instanceof Failure
-                && (((Failure) e).code == 301
-                    || ((Failure) e).code == 401
-                    || ((Failure) e).code == 409))) throw e;
+        if (result.length() == 0 || sessionFailure(e)) throw e;
         reason = "upstream";
         break;
       }

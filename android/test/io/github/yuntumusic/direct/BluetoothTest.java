@@ -25,6 +25,10 @@ public final class BluetoothTest extends MediaOutputTest {
     }
 
     public boolean bindService(Intent intent, final ServiceConnection connection, int flags) {
+      // API 19 also probes the optional stock player. OemContext tests it separately below.
+      if (new ComponentName(
+              "com.ecarx.multimedia", "com.ecarx.multimedia.modules.service.MediaPlayService")
+          .equals(intent.getComponent())) return false;
       binds++;
       if (!intent.getComponent().getClassName().equals("ecarx.bluetooth.service.a2dp.A2dpService"))
         throw new AssertionError("wrong service");

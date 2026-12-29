@@ -35,6 +35,10 @@ public final class Api {
     return count == 10 || count == 20 || count == 30 || count == 50 ? count : 20;
   }
 
+  static String radioPath(Context c, boolean heart) {
+    return (heart ? "/v1/heart" : "/v1/fm") + "?limit=" + fmCount(c);
+  }
+
   public static String encode(String s) {
     try {
       return URLEncoder.encode(s, "UTF-8");

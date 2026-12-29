@@ -13,7 +13,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "android/build"
 PACKAGE = "io.github.yuntumusic.direct"
-OFFLINE = ["NativeTest", "NativeNetworkTest", "MediaOutputTest", "OverlayTextTest",
+OFFLINE = ["NativeTest", "NativeNetworkTest", "MediaOutputTest", "HeartPlaybackTest", "OverlayTextTest",
            "LargeCardTest", "FloatingLyricsTest", "StartupTest", "OverlayCompatTest", "BluetoothTest"]
 FIXTURE = set(OFFLINE) - {"NativeTest", "NativeNetworkTest"}
 LIVE = ["NativeLiveTest", "NativePlaybackTest"]

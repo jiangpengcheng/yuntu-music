@@ -23,6 +23,10 @@ public final class NativeTest extends Instrumentation {
   final class Fake extends NativeTransport {
     int details, fm, mutationCalls;
     boolean noSource, mutationFails;
+    int heartCalls, playlistCalls, likeReads, detailReads, failAt, failCode;
+    boolean pagedLikes;
+    JSONArray likeIds = new JSONArray().put(1).put(2), recommendations = new JSONArray();
+    NativeApi logoutInHeart;
     CountDownLatch entered, release;
 
     Fake(Context c) {
@@ -49,8 +53,10 @@ public final class NativeTest extends Instrumentation {
         return reply(
             NativeApi.obj(
                 "code", 200, "profile", NativeApi.obj("userId", 7, "nickname", "fixture")));
-      if (uri.equals("/api/song/like/get"))
-        return reply(NativeApi.obj("code", 200, "ids", new JSONArray().put(1).put(2)));
+      if (uri.equals("/api/song/like/get")) {
+        likeReads++;
+        return reply(NativeApi.obj("code", 200, "ids", likeIds));
+      }
       if (uri.equals("/api/radio/like") || uri.equals("/api/playlist/manipulate/tracks")) {
         mutationCalls++;
         if (mutationFails) throw NativeApi.fail(512);
@@ -68,10 +74,29 @@ public final class NativeTest extends Instrumentation {
                 NativeApi.obj("creator", NativeApi.obj("userId", 7), "trackIds", ids)));
       }
       if (uri.equals("/api/v3/song/detail")) {
+        detailReads++;
         JSONArray ids = new JSONArray(data.getString("c")), songs = new JSONArray();
         for (int i = ids.length() - 1; i >= 0; i--)
           songs.put(song(ids.getJSONObject(i).getLong("id")));
         return reply(NativeApi.obj("code", 200, "songs", songs));
+      }
+      if (uri.equals("/api/playmode/intelligence/list")) {
+        heartCalls++;
+        String seed = data.getString("songId");
+        if (!mode.equals("eapi")
+            || mutation
+            || timeout <= 0
+            || timeout > 6000
+            || !cookie.contains("MUSIC_U=")
+            || !data.getString("type").equals("fromPlayOne")
+            || !data.getString("playlistId").equals("10")
+            || !seed.equals(data.getString("startMusicId"))
+            || !seed.matches("[1-9][0-9]{0,14}")
+            || data.getInt("count") < 1
+            || data.getInt("count") > 50) throw new AssertionError("heart request");
+        if (logoutInHeart != null) logoutInHeart.request("POST", "/v1/logout");
+        if (heartCalls == failAt) throw NativeApi.fail(failCode);
+        return reply(NativeApi.obj("code", 200, "data", recommendations));
       }
       if (uri.equals("/api/v1/radio/get")) {
         JSONArray songs = new JSONArray();
@@ -109,7 +134,19 @@ public final class NativeTest extends Instrumentation {
             NativeApi.obj(
                 "code", 200, "result", NativeApi.obj(name, new JSONArray().put(song(1)))));
       }
-      if (uri.equals("/api/user/playlist"))
+      if (uri.equals("/api/user/playlist")) {
+        playlistCalls++;
+        if (pagedLikes && data.getInt("offset") == 0)
+          return reply(
+              NativeApi.obj(
+                  "playlist",
+                  new JSONArray()
+                      .put(NativeApi.obj("id", 9, "specialType", 5, "userId", 8))
+                      .put(NativeApi.obj("id", 8, "specialType", 0, "userId", 7)),
+                  "more",
+                  true));
+        if (pagedLikes && data.getInt("offset") != 2)
+          throw new AssertionError("incorrect playlist offset");
         return reply(
             NativeApi.obj(
                 "code",
@@ -118,10 +155,13 @@ public final class NativeTest extends Instrumentation {
                 new JSONArray()
                     .put(
                         NativeApi.obj(
-                            "id", 10, "name", "own", "creator", NativeApi.obj("userId", 7)))
-                    .put(NativeApi.obj("id", 11, "creator", NativeApi.obj("userId", 8))),
+                            "id", 11, "specialType", 5, "creator", NativeApi.obj("userId", 8)))
+                    .put(
+                        NativeApi.obj(
+                            "id", 10, "specialType", 5, "creator", NativeApi.obj("userId", 7))),
                 "more",
                 true));
+      }
       if (uri.startsWith("/api/v1/album/") || uri.equals("/api/v1/artist/songs"))
         return reply(
             NativeApi.obj("code", 200, "songs", new JSONArray().put(song(1)), "more", false));
@@ -141,6 +181,103 @@ public final class NativeTest extends Instrumentation {
         NativeApi.obj("name", "album", "picUrl", "https://p1.music.126.net/test.jpg"),
         "dt",
         180000);
+  }
+
+  private void checkHeart(Context c) throws Exception {
+    Fake f = new Fake(c);
+    NativeApi api = new NativeApi(c, f);
+    f.pagedLikes = true;
+    f.likeIds.put(3).put(4).put("bad");
+    f.recommendations
+        .put(NativeApi.obj("id", 30, "songInfo", JSONObject.NULL))
+        .put(NativeApi.obj("songInfo", song(-1)));
+    int[] expected = {11, 11, 19, 14, 12, 20, 18, 15, 11, 16, 13};
+    for (int id : expected) f.recommendations.put(NativeApi.obj("songInfo", song(id)));
+    JSONObject batch = api.request("GET", "/v1/heart?limit=10");
+    JSONArray rows = batch.getJSONArray("items");
+    check("heart finds own special playlist on a later page", f.playlistCalls == 2);
+    check(
+        "heart keeps duplicates and every song beyond the requested count",
+        !batch.getBoolean("partial")
+            && rows.length() == expected.length
+            && rows.getJSONObject(0).getString("artist").equals("artist")
+            && f.detailReads == 0);
+    for (int i = 0; i < expected.length; i++) {
+      JSONObject item = rows.getJSONObject(i);
+      check(
+          "heart keeps upstream position " + i,
+          item.getInt("id") == expected[i] && !item.getBoolean("liked"));
+    }
+    f.recommendations = new JSONArray().put(song(18)).put(song(3)).put(song(12)).put(song(3));
+    rows = api.request("GET", "/v1/heart?limit=4").getJSONArray("items");
+    check(
+        "heart labels likes in place when returned by the server",
+        rows.getJSONObject(0).getInt("id") == 18
+            && rows.getJSONObject(1).getInt("id") == 3
+            && rows.getJSONObject(1).getBoolean("liked")
+            && rows.getJSONObject(2).getInt("id") == 12
+            && rows.getJSONObject(3).getInt("id") == 3
+            && rows.getJSONObject(3).getBoolean("liked"));
+    int before = f.heartCalls;
+    batch = api.request("GET", "/v1/heart?limit=99");
+    check(
+        "heart accepts the same short batch again without requesting filler",
+        batch.getInt("requested") == 50
+            && batch.getBoolean("partial")
+            && batch.getJSONArray("items").toString().equals(rows.toString())
+            && f.heartCalls == before + 1
+            && f.playlistCalls == 2
+            && f.likeReads == 1
+            && f.detailReads == 0);
+    f.recommendations = new JSONArray();
+    batch = api.request("GET", "/v1/heart");
+    check(
+        "heart empty response never replaced with likes",
+        batch.getJSONArray("items").length() == 0 && f.detailReads == 0);
+    f.failAt = f.heartCalls + 1;
+    f.failCode = 503;
+    try {
+      api.request("GET", "/v1/heart");
+      throw new AssertionError("heart upstream error");
+    } catch (NativeApi.Failure e) {
+      check("heart surfaces errors without adding likes", e.code == 503 && f.detailReads == 0);
+    }
+    f.failAt = f.heartCalls + 1;
+    f.failCode = 301;
+    try {
+      api.request("GET", "/v1/heart");
+      throw new AssertionError("heart expired session");
+    } catch (NativeApi.Failure e) {
+      check("heart rejects stale batch", e.body.getString("code").equals("LOGIN_REQUIRED"));
+    }
+    f.likeIds = new JSONArray();
+    api.request("POST", "/v1/songs/1/like?value=false");
+    before = f.heartCalls;
+    try {
+      api.request("GET", "/v1/heart");
+      throw new AssertionError("heart empty library");
+    } catch (NativeApi.Failure e) {
+      check(
+          "heart refreshes likes and handles empty library",
+          e.body.getString("code").equals("NO_LIKED_SONGS")
+              && f.likeReads == 2
+              && f.heartCalls == before);
+    }
+    f.likeIds.put(1);
+    api.request("POST", "/v1/songs/1/like?value=true");
+    f.logoutInHeart = api;
+    try {
+      api.request("GET", "/v1/heart");
+      throw new AssertionError("heart logout race");
+    } catch (NativeApi.Failure e) {
+      check("heart discards response after logout", e.code == 409);
+    }
+    try {
+      api.request("GET", "/v1/heart");
+      throw new AssertionError("heart logged out");
+    } catch (NativeApi.Failure e) {
+      check("heart login required", e.body.getString("code").equals("LOGIN_REQUIRED"));
+    }
   }
 
   public void onStart() {
@@ -302,6 +439,7 @@ public final class NativeTest extends Instrumentation {
             "no source keeps auto-skip contract",
             e.body.getString("code").equals("NO_PLAYABLE_SOURCE"));
       }
+      checkHeart(c);
       final NativeApi racing = api;
       id = api.request("POST", "/v1/login/qr").getString("id");
       final String poll = id;

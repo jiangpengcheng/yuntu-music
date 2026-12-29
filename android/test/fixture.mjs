@@ -42,7 +42,8 @@ const store = {
     this.cookie = c;
   },
 };
-const likedIds=new Set();
+const likedIds = new Set([1201, 1202]);
+let nextHeartId = 10001;
 const audioRequests = new Map();
 let retryLyric = true;
 let retryPage = true;
@@ -62,7 +63,7 @@ const upstream = async (name, p) => {
     body = {
       ...body,
       playlist: [
-        { id: 10, name: "一路向前 · 本地测试歌单", trackCount: 102, creator: {userId:42} },
+        { id: 10, name: "本地测试账号喜欢的音乐", specialType: 5, trackCount: likedIds.size, creator: {userId:42} },
         { id: 11, name: "晚风与城市", trackCount: 3, creator: {userId:42} },
       ],
       more: false,
@@ -90,6 +91,17 @@ const upstream = async (name, p) => {
     fm++;
     body.data = [song(fm * 10 + 1), song(fm * 10 + 2)];
   }
+  if (name === "playmode_intelligence_list") {
+    if (Number(p.playlistId) !== 10 || !likedIds.has(Number(p.songId)) ||
+        p.type !== "fromPlayOne" || p.startMusicId !== p.songId ||
+        !Number.isInteger(p.count) || p.count < 1 || p.count > 50)
+      throw {status: 400};
+    body.data = Array.from({ length: p.count }, (_, index) => {
+      // Duplicate both within the batch and across the playback test's queue boundary.
+      const id = index < 2 ? 499 : nextHeartId++;
+      return { id, recommended: true, songInfo: song(id) };
+    });
+  }
   if (name === "lyric") {
     if (Number(p.id) === 9003 && retryLyric) { retryLyric=false; throw {status:504}; }
     if (Number(p.id) === 9001) await new Promise(r=>setTimeout(r,1500));
@@ -97,7 +109,8 @@ const upstream = async (name, p) => {
   }
   if(name === "lyric" && Number(p.id) === 9001)body.lrc={lyric:"[00:00]旧请求歌词不能覆盖新歌曲"};
   if(name === "lyric" && Number(p.id) === 9002)body.lrc={lyric:""};
-  if (name === "song_detail") body.songs=[];
+  if (name === "song_detail")
+    body.songs = JSON.parse(p.c).filter(({id}) => likedIds.has(id)).map(({id}) => song(id));
   if (name === "song_url_v1") {
     const id=Number(p.id);audioRequests.set(String(id),(audioRequests.get(String(id))||0)+1);
     if (id===997) throw {status:504};
@@ -141,6 +154,8 @@ const server = http.createServer(async (req, res) => {
     let chunks=[];for await(const chunk of req)chunks.push(chunk);
     const {uri,data}=JSON.parse(Buffer.concat(chunks));
     const names={'/api/song/enhance/player/url/v1':'song_url_v1','/api/song/lyric':'lyric','/api/v3/song/detail':'song_detail','/api/w/nuser/account/get':'login_status','/api/song/like/get':'likelist','/api/radio/like':'like','/api/v1/radio/get':'personal_fm'};
+    names["/api/user/playlist"] = "user_playlist";
+    names["/api/playmode/intelligence/list"] = "playmode_intelligence_list";
     const p={...data}; if(data.ids)p.id=JSON.parse(data.ids)[0];if(data.trackId)p.id=data.trackId;if('like' in p)p.like=String(p.like);
     try {const r=await upstream(names[uri],p);if(names[uri]==='login_status')r.body=r.body.data;res.end(JSON.stringify(r));}
     catch(e){res.end(JSON.stringify({failure:e.body?.code||e.status||502}));}return;
